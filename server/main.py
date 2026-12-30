@@ -22,11 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 if __package__:
-    from . import ai_audio, ai_transport, complete_mix, feishu_sync, revisions, script_agent
+    from . import ai_audio, ai_transport, complete_mix, declip_agent, feishu_sync, revisions, script_agent
 else:
     import ai_audio
     import ai_transport
     import complete_mix
+    import declip_agent
     import feishu_sync
     import revisions
     import script_agent
@@ -34,7 +35,13 @@ else:
 DATA = Path(os.environ.get('VIDEOSTUDIO_DATA_DIR', Path.home() / '.videofusion-studio')).expanduser().resolve()
 MEDIA = DATA / 'media'
 JOBS_DIR = DATA / 'jobs'
+JIANYING_STAGE = DATA / 'jianying-stage'
+JIANYING_QUEUE_FILE = DATA / 'jianying-queue.json'
 TASK_FOLDERS_FILE = DATA / 'task-folders.json'
+DEFAULT_JIANYING_AUTO_PROMPT = (
+    '基于上传的全部原始素材直接智能剪辑成片：自动挑选精彩画面并合理编排镜头节奏，'
+    '添加流畅转场、匹配清晰字幕与贴合氛围的背景音乐，并进行智能调色与画质优化，输出高质量成片。'
+)
 FFMPEG = os.environ.get('VIDEOSTUDIO_FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('VIDEOSTUDIO_FFPROBE', 'ffprobe')
 MAX_UPLOAD = 2 * 1024 * 1024 * 1024
@@ -59,7 +66,7 @@ WEB = None
 FEISHU_FOLDER_KEYS = (
     'feishu_record_id', 'feishu_app_token', 'feishu_table_id',
     'feishu_field_is_edited', 'feishu_created_time', 'feishu_edited',
-    'feishu_script_agent',
+    'feishu_script_agent', 'reference_image_ids',
 )
 
 class RequestError(Exception):
@@ -181,6 +188,302 @@ def sanitize_output_name(value):
     value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', value).strip(' .')[:120]
     value = re.sub(r'\.mp4$', '', value, flags=re.I).strip(' .')
     return value or '剪辑任务'
+
+
+def _safe_stage_filename(raw_name, fallback_ext='.mp4'):
+    name = Path(str(raw_name or 'asset').replace('\\', '/')).name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', name).strip(' .')
+    if not name:
+        name = 'asset'
+    stem = Path(name).stem[:120] or 'asset'
+    suffix = Path(name).suffix[:16]
+    if not suffix:
+        suffix = fallback_ext
+    return f'{stem}{suffix}'
+
+
+def _default_ext_for_item(item):
+    mime = str(item.get('mime_type') or '').lower()
+    if mime in ('image/jpeg', 'image/jpg'):
+        return '.jpg'
+    if mime == 'image/png':
+        return '.png'
+    if mime == 'image/webp':
+        return '.webp'
+    if item.get('type') == 'image':
+        return '.png'
+    if item.get('type') == 'audio':
+        return '.mp3'
+    return '.mp4'
+
+
+def _link_or_copy_stage(src: Path, dst: Path):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        try:
+            if dst.stat().st_size == src.stat().st_size:
+                return
+            dst.unlink()
+        except OSError:
+            pass
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def prepare_jianying_attachments(body):
+    if not isinstance(body, dict):
+        raise RequestError('附件准备参数无效。')
+    media_ids = body.get('media_ids') or []
+    job_ids = body.get('job_ids') or []
+    if not isinstance(media_ids, list) or not isinstance(job_ids, list):
+        raise RequestError('media_ids 与 job_ids 必须是列表。')
+    media_ids = list(dict.fromkeys(str(v) for v in media_ids if v))
+    job_ids = list(dict.fromkeys(str(v) for v in job_ids if v))
+    if len(media_ids) + len(job_ids) > 10:
+        raise RequestError('剪映 MCP 每批最多支持 10 个本地素材附件。')
+    attachments = []
+    with lock:
+        for mid in media_ids:
+            if not re.fullmatch(r'[0-9a-f]{32}', mid) or mid not in media:
+                raise RequestError(f'素材不存在：{mid}')
+            src = MEDIA / mid
+            if not src.is_file():
+                raise RequestError(f'素材磁盘文件缺失：{mid}')
+            item = media[mid]
+            stage_name = _safe_stage_filename(item.get('name'), _default_ext_for_item(item))
+            dst = JIANYING_STAGE / mid / stage_name
+            _link_or_copy_stage(src, dst)
+            attachments.append({'name': stage_name, 'path': str(dst.resolve())})
+        for jid in job_ids:
+            if not re.fullmatch(r'[0-9a-f]{32}', jid):
+                raise RequestError(f'成片编号无效：{jid}')
+            job = jobs.get(jid) or revisions.load(JOBS_DIR, jid)
+            if not job or job.get('status') != 'done':
+                raise RequestError(f'成片尚未完成或不存在：{jid}')
+            ext = '.webm' if job.get('output_format') == 'webm-alpha' else '.mp4'
+            src = JOBS_DIR / jid / f'result{ext}'
+            if not src.is_file():
+                raise RequestError(f'成片文件缺失：{jid}')
+            stage_name = _safe_stage_filename(job.get('output_filename') or f'result{ext}', ext)
+            dst = JIANYING_STAGE / f'job_{jid}' / stage_name
+            _link_or_copy_stage(src, dst)
+            attachments.append({'name': stage_name, 'path': str(dst.resolve())})
+    return {'attachments': attachments}
+
+
+def load_jianying_queue():
+    default_state = {
+        'config': {
+            'auto_enqueue_on_sync': True,
+            'auto_start_on_sync': True,
+            'skip_llm_on_sync': True,
+            'auto_mark_feishu': True,
+            'auto_declip_with_agy': True,
+            'declip_min_severity': 'high',
+            'kind': 'editor',
+            'resolution': '1080P',
+            'format': 'MP4',
+            'export_dir': '',
+            'default_prompt': DEFAULT_JIANYING_AUTO_PROMPT,
+        },
+        'items': [],
+    }
+    try:
+        saved = json.loads(JIANYING_QUEUE_FILE.read_text(encoding='utf-8'))
+        if isinstance(saved, dict):
+            cfg = saved.get('config') if isinstance(saved.get('config'), dict) else {}
+            items = saved.get('items') if isinstance(saved.get('items'), list) else []
+            return {'config': {**default_state['config'], **cfg}, 'items': items[:500]}
+    except (OSError, ValueError):
+        pass
+    return default_state
+
+
+def save_jianying_queue(body):
+    if not isinstance(body, dict):
+        raise RequestError('剪映队列数据格式无效。')
+    current = load_jianying_queue()
+    cfg = body.get('config')
+    items = body.get('items')
+    if cfg is not None:
+        if not isinstance(cfg, dict):
+            raise RequestError('队列配置格式无效。')
+        current['config'].update(cfg)
+    if items is not None:
+        if not isinstance(items, list) or len(items) > 500:
+            raise RequestError('队列条目必须是数组且不超过 500 条。')
+        current['items'] = [item for item in items if isinstance(item, dict)]
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = JIANYING_QUEUE_FILE.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, JIANYING_QUEUE_FILE)
+    return current
+
+
+def declip_jianying_folder(body):
+    if not isinstance(body, dict):
+        raise RequestError('去穿模参数格式无效。')
+    media_ids = [str(v) for v in (body.get('media_ids') or []) if v]
+    ref_image_ids = [str(v) for v in (body.get('reference_image_ids') or []) if v]
+    antigravity_path = str(body.get('antigravity_path') or '')
+    agent_model = str(body.get('agent_model') or '')
+    min_severity = str(body.get('min_severity') or 'high').strip().lower()
+    if min_severity not in ('high', 'medium', 'low'):
+        min_severity = 'high'
+
+    if not media_ids:
+        raise RequestError('没有需要去穿模的视频素材。')
+    if not ref_image_ids:
+        return {
+            'cleaned_media_ids': media_ids,
+            'reports': [],
+            'total_removed_segments': 0,
+            'total_removed_seconds': 0.0,
+            'aborted': False,
+            'abort_reason': '',
+        }
+
+    # Stage reference images with real file extensions
+    ref_paths: list[Path] = []
+    with lock:
+        for rid in ref_image_ids:
+            if not re.fullmatch(r'[0-9a-f]{32}', rid) or rid not in media:
+                continue
+            src = MEDIA / rid
+            if not src.is_file():
+                continue
+            item = media[rid]
+            if item.get('type') != 'image':
+                continue
+            stage_name = _safe_stage_filename(item.get('name'), _default_ext_for_item(item))
+            dst = JIANYING_STAGE / f'ref_{rid}' / stage_name
+            _link_or_copy_stage(src, dst)
+            ref_paths.append(dst.resolve())
+
+    if not ref_paths:
+        return {
+            'cleaned_media_ids': media_ids,
+            'reports': [],
+            'total_removed_segments': 0,
+            'total_removed_seconds': 0.0,
+            'aborted': False,
+            'abort_reason': '',
+        }
+
+    cleaned_ids: list[str] = []
+    reports: list[dict] = []
+    total_removed_segments = 0
+    total_removed_seconds = 0.0
+
+    for mid in media_ids:
+        with lock:
+            item = dict(media.get(mid) or {})
+        if not item or item.get('type') != 'video':
+            cleaned_ids.append(mid)
+            continue
+        src = MEDIA / mid
+        if not src.is_file():
+            raise RequestError(f'找不到待去穿模视频文件：{mid}')
+
+        stage_in_name = _safe_stage_filename(item.get('name'), '.mp4')
+        stage_in = JIANYING_STAGE / f'declip_in_{mid}' / stage_in_name
+        _link_or_copy_stage(src, stage_in)
+
+        out_dir = JIANYING_STAGE / f'declip_out_{uuid.uuid4().hex[:10]}'
+        out_name = f'{Path(stage_in_name).stem}_已去穿模.mp4'
+        out_path = out_dir / out_name
+
+        try:
+            result = declip_agent.declip_video(
+                video_path=stage_in,
+                duration=float(item.get('duration') or 0.0),
+                has_audio=bool(item.get('has_audio', True)),
+                reference_image_paths=ref_paths,
+                output_path=out_path,
+                ffmpeg=FFMPEG,
+                antigravity_path=antigravity_path,
+                agent_model=agent_model,
+                min_severity=min_severity,
+            )
+        except declip_agent.DeclipError as exc:
+            raise RequestError(str(exc)) from exc
+
+        report = {
+            'source_media_id': mid,
+            'source_name': item.get('name', mid),
+            'modified': bool(result.get('modified')),
+            'aborted': bool(result.get('aborted')),
+            'abort_reason': result.get('abort_reason', ''),
+            'bad_segments': result.get('bad_segments') or [],
+            'removed_seconds': float(result.get('removed_seconds') or 0.0),
+            'summary': result.get('summary', ''),
+        }
+        reports.append(report)
+
+        if result.get('aborted'):
+            return {
+                'cleaned_media_ids': media_ids,
+                'reports': reports,
+                'total_removed_segments': total_removed_segments,
+                'total_removed_seconds': round(total_removed_seconds, 2),
+                'aborted': True,
+                'abort_reason': f'视频「{item.get("name", mid)}」{result.get("abort_reason")}',
+            }
+
+        if result.get('modified') and out_path.is_file():
+            imported = import_local_media_file({'path': str(out_path.resolve())})
+            cleaned_ids.append(imported['id'])
+            report['cleaned_media_id'] = imported['id']
+            total_removed_segments += len(report['bad_segments'])
+            total_removed_seconds += report['removed_seconds']
+        else:
+            cleaned_ids.append(mid)
+
+    return {
+        'cleaned_media_ids': cleaned_ids,
+        'reports': reports,
+        'total_removed_segments': total_removed_segments,
+        'total_removed_seconds': round(total_removed_seconds, 2),
+        'aborted': False,
+        'abort_reason': '',
+    }
+
+
+def import_local_media_file(body):
+    if not isinstance(body, dict) or not isinstance(body.get('path'), str):
+        raise RequestError('请提供有效的本地文件路径。')
+    raw_path = body['path'].strip()
+    if not raw_path:
+        raise RequestError('文件路径不能为空。')
+    src = Path(raw_path).expanduser()
+    if not src.is_absolute():
+        raise RequestError('文件路径必须是绝对路径。')
+    if src.is_symlink() or not src.is_file():
+        raise RequestError('找不到指定的本地成片文件。')
+    size = src.stat().st_size
+    if not 0 < size <= MAX_UPLOAD:
+        raise RequestError('文件为空或超过 2 GB 限制。')
+    name = src.name[:255] or '剪映成片.mp4'
+    mid = uuid.uuid4().hex
+    tmp = MEDIA / (mid + '.upload')
+    destination = MEDIA / mid
+    try:
+        shutil.copy2(src, tmp)
+        digest = sha256_file(tmp)
+        metadata = probe(tmp, name)
+        metadata.update(id=mid, name=name, sha256=digest)
+        os.replace(tmp, destination)
+        with lock:
+            media[mid] = metadata
+            save_media_index()
+        return metadata
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 def save_job_manifest(jid):
     with lock:
@@ -1252,6 +1555,8 @@ def run_feishu_sync_job(sync_id, body):
         antigravity_path = str(body.get('antigravity_path') or '')
         agent_model = str(body.get('agent_model') or '')
         prompt_template = str(body.get('script_prompt_template') or '')
+        skip_script_agent = bool(body.get('skip_script_agent'))
+        default_jy_prompt = str(body.get('default_jianying_prompt') or '').strip() or DEFAULT_JIANYING_AUTO_PROMPT
 
         _sync_log(sync_id, '正在连接飞书并解析多维表格…', progress=5)
         client = feishu_sync.FeishuClient(app_id, app_secret)
@@ -1297,6 +1602,7 @@ def run_feishu_sync_job(sync_id, body):
         updated_count = 0
         skipped_count = 0
         generated_scripts = 0
+        synced_folder_ids = []
         errors = []
 
         for idx, rec in enumerate(pending_records, 1):
@@ -1312,13 +1618,15 @@ def run_feishu_sync_job(sync_id, body):
                     continue
 
                 ref_attachments = feishu_sync.extract_attachments(row.get(field_map['reference_video']))
+                ref_img_col = field_map.get('reference_images')
+                ref_image_attachments = feishu_sync.extract_attachments(row.get(ref_img_col)) if ref_img_col else []
                 existing_script = feishu_sync.extract_text_value(row.get(field_map['script']))
                 created_val = row.get(field_map['created_time'])
 
-                # 1. Download reference video (if provided)
+                # 1. Download reference video (skipped in Jianying direct-edit mode)
                 ref_meta = None
                 ref_media_id = None
-                if ref_attachments:
+                if ref_attachments and not skip_script_agent:
                     _sync_log(sync_id, f'[{idx}/{total}] 正在下载参考视频：{ref_attachments[0]["name"]}…',
                               progress=base_progress + 2)
                     imported_ref = _import_feishu_attachment(
@@ -1328,6 +1636,17 @@ def run_feishu_sync_job(sync_id, body):
                         raise feishu_sync.FeishuError(f'参考视频列附件「{imported_ref["name"]}」不是视频文件。')
                     ref_meta = imported_ref
                     ref_media_id = imported_ref['id']
+
+                # 1b. Download clean reference product images (for automatic AI declipping)
+                reference_image_ids = []
+                for r_idx, r_att in enumerate(ref_image_attachments[:6], 1):
+                    _sync_log(sync_id, f'[{idx}/{total}] 正在下载参考图 {r_idx}/{min(len(ref_image_attachments), 6)}：{r_att["name"]}…',
+                              progress=base_progress + 3)
+                    imported_img = _import_feishu_attachment(
+                        client, r_att, target['app_token'], target['table_id'],
+                    )
+                    if imported_img.get('type') == 'image' and imported_img['id'] not in reference_image_ids:
+                        reference_image_ids.append(imported_img['id'])
 
                 # 2. Download all source media items (1 = single edit, N = mashup into 1 video)
                 source_metas = []
@@ -1353,7 +1672,11 @@ def run_feishu_sync_job(sync_id, body):
 
                 # 3. Generate editing script via selected Agent if Feishu column 4 is empty
                 script_text = existing_script
-                if not script_text:
+                if skip_script_agent:
+                    if not script_text:
+                        script_text = default_jy_prompt
+                    _sync_log(sync_id, f'[{idx}/{total}] 剪映直通模式：跳过大模型拆片，直接准备送入剪映成片队列。')
+                elif not script_text:
                     if not ref_media_id or not ref_meta:
                         skipped_count += 1
                         _sync_log(sync_id, f'[{idx}/{total}] 既无参考视频也无剪辑脚本，无法自动生成脚本，已跳过。',
@@ -1400,6 +1723,7 @@ def run_feishu_sync_job(sync_id, body):
                     'feishu_created_time': feishu_sync.format_created_time(created_val),
                     'feishu_edited': False,
                     'feishu_script_agent': selected_agent,
+                    'reference_image_ids': reference_image_ids,
                 }
                 with lock:
                     validated = validate_task_folder_fields(folder_payload)
@@ -1408,15 +1732,18 @@ def run_feishu_sync_job(sync_id, body):
                         None,
                     )
                     if existing_idx is not None:
+                        folder_id = task_folders[existing_idx]['id']
                         task_folders[existing_idx] = {
-                            'id': task_folders[existing_idx]['id'],
+                            'id': folder_id,
                             **validated,
                             **feishu_meta,
                         }
                         updated_count += 1
                     else:
-                        task_folders.append({'id': uuid.uuid4().hex, **validated, **feishu_meta})
+                        folder_id = uuid.uuid4().hex
+                        task_folders.append({'id': folder_id, **validated, **feishu_meta})
                         created_count += 1
+                    synced_folder_ids.append(folder_id)
                     save_task_folders()
 
                 _sync_log(
@@ -1441,7 +1768,8 @@ def run_feishu_sync_job(sync_id, body):
         _sync_log(
             sync_id, summary, status='done', progress=100,
             created_folders=created_count, updated_folders=updated_count,
-            generated_scripts=generated_scripts, skipped_rows=skipped_count, errors=errors,
+            generated_scripts=generated_scripts, skipped_rows=skipped_count,
+            synced_folder_ids=synced_folder_ids, errors=errors,
         )
     except (feishu_sync.FeishuError, script_agent.AgentError, RequestError) as err:
         _sync_log(sync_id, f'同步失败：{err}', status='error', error=str(err))
@@ -1929,6 +2257,19 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/feishu/mark-edited':
                 self.send_json(mark_folder_edited_in_feishu(body))
                 return
+            if url.path == '/api/jianying/prepare-attachments':
+                self.send_json(prepare_jianying_attachments(body))
+                return
+            if url.path == '/api/jianying/import-file':
+                self.send_json(import_local_media_file(body))
+                return
+            if url.path == '/api/jianying/queue':
+                with lock:
+                    self.send_json(save_jianying_queue(body))
+                return
+            if url.path == '/api/jianying/declip-folder':
+                self.send_json(declip_jianying_folder(body))
+                return
             self.send_json({'error':'接口不存在。'},404)
         except RequestError as e: self.send_json({'error':str(e)},400)
         except (BrokenPipeError, ConnectionResetError): pass
@@ -1987,6 +2328,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/task-folders':
                 with lock: folders = json.loads(json.dumps(task_folders))
                 self.send_json({'folders':folders}); return
+            if path == '/api/jianying/queue':
+                with lock:
+                    self.send_json(load_jianying_queue())
+                return
             match=re.fullmatch(r'/api/media/([0-9a-f]{32})/stream',path)
             if match:
                 item=get_item(match.group(1)); content_type=mimetypes.guess_type(item['name'])[0] or item.get('mime_type')

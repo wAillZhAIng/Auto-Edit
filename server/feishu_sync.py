@@ -177,13 +177,53 @@ def resolve_field_map(fields: list[dict]) -> dict[str, str]:
             return valid_fields[fallback_index]['field_name']
         raise FeishuError(f'飞书表格缺少必需列：{DEFAULT_FIELD_NAMES[role]}。')
 
-    return {
-        'created_time': pick('created_time', ('上传时间', '创建时间'), ('上传时间', '创建时间', '时间'), (1001, 5), 0),
-        'reference_video': pick('reference_video', ('参考视频',), ('参考',), (17,), 1),
+    def pick_optional(exact_names: tuple[str, ...], keywords: tuple[str, ...],
+                      preferred_types: tuple[int, ...], exclude: set[str]) -> str | None:
+        for candidate in exact_names:
+            if candidate in by_name and candidate not in exclude:
+                return by_name[candidate]['field_name']
+        for f in valid_fields:
+            name = f['field_name'].strip()
+            if name in exclude:
+                continue
+            if any(k in name for k in keywords):
+                if not preferred_types or f.get('type') in preferred_types:
+                    return f['field_name']
+        return None
+
+    created_col = pick('created_time', ('上传时间', '创建时间'), ('上传时间', '创建时间', '时间'), (1001, 5), 0)
+    ref_images_col = pick_optional(
+        ('参考图', '产品参考图', '参考图片', '无穿模参考图'),
+        ('参考图', '产品图', '商品图'),
+        (17,),
+        {created_col},
+    )
+    # 避免把「参考图」误识别为「参考视频」
+    ref_video_candidates = [f for f in valid_fields if f['field_name'] != ref_images_col]
+    ref_video_col = None
+    for candidate in ('参考视频', '对标视频'):
+        if candidate in by_name and candidate != ref_images_col:
+            ref_video_col = by_name[candidate]['field_name']
+            break
+    if not ref_video_col:
+        for f in ref_video_candidates:
+            name = f['field_name'].strip()
+            if '参考' in name and '图' not in name and f.get('type') == 17:
+                ref_video_col = f['field_name']
+                break
+    if not ref_video_col:
+        ref_video_col = pick('reference_video', ('参考视频',), ('参考视频', '参考'), (17,), 1)
+
+    mapping = {
+        'created_time': created_col,
+        'reference_video': ref_video_col,
         'source_media': pick('source_media', ('原始素材', '素材'), ('原始', '素材'), (17,), 2),
         'script': pick('script', ('剪辑脚本', '脚本', '提示词'), ('脚本', '提示词', '要求'), (1,), 3),
         'is_edited': pick('is_edited', ('是否已剪辑', '已剪辑'), ('已剪辑', '剪辑状态', '完成'), (7,), 4),
     }
+    if ref_images_col:
+        mapping['reference_images'] = ref_images_col
+    return mapping
 
 
 def build_folder_name(created_value, source_attachments: list[dict], record_id: str) -> str:

@@ -205,3 +205,75 @@ dialog.settings-modal { width: min(600px, calc(100vw - 24px)); }
 }
 .prompt-template-head label { margin-bottom: 0; }
 .compact-link { font-size: 11px; }
+
+.jy-card {
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+  padding: 12px; margin-bottom: 12px; display: grid; gap: 8px;
+}
+.jy-card-title { font-size: 13px; color: var(--text); }
+.jy-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.jy-status-text { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.jy-status-text.err { color: var(--error); }
+.jy-status-text.ok { color: var(--accent); }
+.jy-notice {
+  border: 1px solid #2f5c54; background: #142220; border-radius: 8px; padding: 10px 12px;
+  font-size: 11px; line-height: 1.55; color: #bfe8de; margin-bottom: 12px;
+}
+.jy-field { display: grid; gap: 5px; font-size: 12px; }
+.jy-field > span { color: var(--muted); }
+.jy-field input, .jy-field select, .jy-field textarea { width: 100%; }
+.jy-export-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.jy-asset-picker {
+  max-height: 150px; overflow: auto; border: 1px solid var(--line); border-radius: 6px;
+  background: #14171d; padding: 6px 8px; display: grid; gap: 4px;
+}
+.jy-asset-option {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 7px;
+  font-size: 12px; color: var(--text); cursor: pointer;
+}
+.jy-asset-option input { width: auto; min-height: unset; accent-color: var(--accent); }
+.jy-asset-option span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jy-project-list { display: grid; gap: 6px; max-height: 220px; overflow: auto; }
+.jy-project-item {
+  border: 1px solid var(--line); border-radius: 6px; background: #161920; padding: 8px 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.jy-project-info { min-width: 0; display: grid; gap: 3px; }
+.jy-project-info strong { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jy-interaction {
+  border: 1px solid #5c4b2f; background: #221d14; border-radius: 7px; padding: 10px;
+  display: grid; gap: 8px; font-size: 12px;
+}
+.jy-switch-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 9px; border-radius: 6px; background: #161920; border: 1px solid var(--line);
+  font-size: 11.5px; color: var(--text); cursor: pointer;
+}
+.jy-switch-row input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; accent-color: var(--accent); flex: none; }
+.jy-pipeline { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.jy-stage {
+  border: 1px solid var(--line); border-radius: 6px; background: #161920; padding: 6px 4px; text-align: center;
+}
+.jy-stage small { font-size: 10.5px; color: var(--muted); }
+.jy-stage.done { border-color: #2f5c54; background: #142220; }
+.jy-stage.done small { color: var(--accent); }
+.jy-stage.active { border-color: var(--accent); background: #182b28; }
+.jy-stage.active small { color: var(--text); font-weight: 700; }
+.jy-stage.wait { border-color: #7d622a; background: #261f12; }
+.jy-stage.wait small { color: #f6c453; font-weight: 700; }
+.jy-queue-list { display: grid; gap: 6px; max-height: 280px; overflow: auto; }
+.jy-queue-item {
+  border: 1px solid var(--line); border-radius: 7px; background: #161920; padding: 9px 10px;
+  display: grid; gap: 6px;
+}
+.jy-queue-item.running { border-color: var(--accent); }
+.jy-queue-item.waiting { border-color: #7d622a; }
+.jy-queue-item.failed { border-color: #694247; }
+.jy-details { margin-bottom: 12px; background: #161920; }
+.jy-global-banner {
+  margin: 10px 12px 0; padding: 11px 16px; border-radius: 9px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 12.5px; flex-shrink: 0;
+}
+.jy-global-banner.warn { background: #2a2110; border: 1px solid #8a6b29; color: #fde68a; }
+.jy-global-banner.ok { background: #122623; border: 1px solid #2f6f62; color: #a7f3d0; }

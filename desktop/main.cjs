@@ -4,8 +4,10 @@ const net = require('node:net');
 const http = require('node:http');
 const path = require('node:path');
 const {createAiSettingsStore, registerAiSettingsHandlers} = require('./ai-settings.cjs');
+const {createJianyingMcpClient, registerJianyingMcpHandlers} = require('./jianying-mcp.cjs');
 
 let backend;
+let jianyingClient;
 let window;
 let shuttingDown = false;
 let logs = '';
@@ -54,6 +56,19 @@ async function start() {
   if (app.isPackaged) {
     env.VIDEOSTUDIO_FFMPEG = path.join(process.resourcesPath, 'runtime', 'ffmpeg' + exe);
     env.VIDEOSTUDIO_FFPROBE = path.join(process.resourcesPath, 'runtime', 'ffprobe' + exe);
+  } else {
+    if (!env.VIDEOSTUDIO_FFMPEG) {
+      try {
+        const ffmpegPath = require('ffmpeg-static');
+        if (ffmpegPath) env.VIDEOSTUDIO_FFMPEG = ffmpegPath;
+      } catch { /* fallback to PATH */ }
+    }
+    if (!env.VIDEOSTUDIO_FFPROBE) {
+      try {
+        const ffprobe = require('ffprobe-static');
+        if (ffprobe?.path) env.VIDEOSTUDIO_FFPROBE = ffprobe.path;
+      } catch { /* fallback to PATH */ }
+    }
   }
   backend = spawn(command, args, {env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
   backend.on('error', err => { logs += String(err); });
@@ -69,10 +84,23 @@ async function start() {
   const pageUrl = origin + '/';
   registerAiSettingsHandlers(ipcMain, {webContents: window.webContents, pageUrl,
     store: createAiSettingsStore(app.getPath('userData'), safeStorage)});
+  jianyingClient = createJianyingMcpClient();
+  registerJianyingMcpHandlers(ipcMain, {
+    webContents: window.webContents,
+    pageUrl,
+    client: jianyingClient,
+    dialog,
+    getWindow: () => window,
+    defaultExportDir: app.getPath('downloads'),
+  });
   await window.loadURL(pageUrl);
   window.show();
 }
 
 app.whenReady().then(start).catch(err => { dialog.showErrorBox('启动失败', String(err)); app.quit(); });
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', () => { shuttingDown = true; if (backend && backend.exitCode === null) backend.kill(); });
+app.on('before-quit', () => {
+  shuttingDown = true;
+  if (jianyingClient) void jianyingClient.close();
+  if (backend && backend.exitCode === null) backend.kill();
+});

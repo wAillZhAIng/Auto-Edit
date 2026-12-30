@@ -294,6 +294,7 @@ function renderMedia() {
   }
   renderPager('media', state.media.length, renderMedia, mediaSelection);
   renderTaskFolders();
+  window.JianyingStudio?.refreshAssetPickers?.();
 }
 async function loadMedia() {
   const data = await request('/api/media');
@@ -335,8 +336,9 @@ function renderTaskFolders(){
       reset.addEventListener('click',()=>void setFolderEditedState(folder,false));
       actions.append(reset);
     }
+    const sendJy=document.createElement('button');sendJy.type='button';sendJy.className='button subtle compact';sendJy.textContent='送入剪映';sendJy.addEventListener('click',()=>window.JianyingStudio?.prefillFromFolder(folder));
     const remove=document.createElement('button');remove.type='button';remove.className='button subtle compact';remove.textContent='删除';remove.addEventListener('click',()=>void removeTaskFolder(folder));
-    actions.append(edit,remove);card.append(heading,prompt,actions);list.append(card);
+    actions.append(edit,sendJy,remove);card.append(heading,prompt,actions);list.append(card);
   }
   renderPager('folders', state.taskFolders.length, renderTaskFolders);
   updateTaskControls();
@@ -532,7 +534,10 @@ function showCompleted(job, card=null, plan=null) {
   download.download = fileName;
   download.textContent = '下载';
   download.setAttribute('aria-label', `下载成片：${fileName}`);
-  actions.append(play, download);
+  const sendJy = button('送入剪映');
+  sendJy.setAttribute('aria-label', `将成片送入剪映：${fileName}`);
+  sendJy.addEventListener('click', () => window.JianyingStudio?.prefillFromJob(job));
+  actions.append(play, download, sendJy);
 
   const form = document.createElement('form');
   form.className = 'revision-form';
@@ -572,6 +577,7 @@ async function loadCompleted() {
   }
   renderMixPage();
   updateTaskControls();
+  window.JianyingStudio?.refreshAssetPickers?.();
 }
 async function configuredAi() {
   await aiSettingsReady;
@@ -895,7 +901,7 @@ $('feishu-test-button').onclick=async()=>{
     btn.disabled=false;
   }
 };
-$('settings-button').onclick=openSettings;$('ai-settings-link').onclick=openSettings;$('settings-cancel').onclick=()=>$('settings-dialog').close();
+$('settings-button').onclick=openSettings;$('settings-cancel').onclick=()=>$('settings-dialog').close();
 $('settings-save').onclick=async()=>{
   const settings=Object.fromEntries(Object.entries(AI_SETTING_INPUTS).map(([key,id])=>[key,($(id)?.value||'').trim()]));
   settings.execution_mode=settings.execution_mode||'local_agent';
@@ -965,10 +971,11 @@ async function runFeishuSync(){
   syncing=true;
   updateTaskControls();
   const btn=$('feishu-sync-button');
-  btn.textContent='⟳ 同步中…';
+  if(btn) btn.textContent='⟳ 同步中…';
   $('feishu-sync-logs-wrap').open=true;
   renderSyncPanel({status:'running',progress:3,message:'正在启动飞书一键同步…',logs:['正在连接本地服务…']});
   try{
+    const jyCfg = window.JianyingStudio?.getQueueConfig?.() || {};
     const started=await post('/api/feishu/sync',{
       feishu_app_id:appId,
       feishu_app_secret:appSecret,
@@ -978,6 +985,8 @@ async function runFeishuSync(){
       antigravity_path:state.ai.antigravity_path||'',
       agent_model:state.ai.agent_model||'',
       script_prompt_template:state.ai.script_prompt_template||state.defaultPromptTemplate||'',
+      skip_script_agent:Boolean(jyCfg.skip_llm_on_sync),
+      default_jianying_prompt:jyCfg.default_prompt||'',
     });
     for(;;){
       const job=await request(`/api/feishu/sync/${encodeURIComponent(started.sync_id)}`);
@@ -985,6 +994,7 @@ async function runFeishuSync(){
       if(job.status==='done'){
         await Promise.allSettled([loadMedia(), loadTaskFolders()]);
         toast(job.message||'飞书一键同步完成');
+        await window.JianyingStudio?.onFeishuSyncCompleted?.(job.synced_folder_ids || []);
         break;
       }
       if(job.status==='error'){
@@ -998,12 +1008,12 @@ async function runFeishuSync(){
     toast(`飞书同步失败：${error.message}`);
   }finally{
     syncing=false;
-    btn.textContent='⟳ 一键同步';
+    if(btn) btn.textContent='⟳ 一键同步';
     updateTaskControls();
   }
 }
-$('feishu-sync-button').onclick=()=>void runFeishuSync();
-$('feishu-sync-close').onclick=()=>$('feishu-sync-panel').classList.add('hidden');
+$('feishu-sync-button')?.addEventListener('click',()=>void runFeishuSync());
+$('feishu-sync-close')?.addEventListener('click',()=>$('feishu-sync-panel').classList.add('hidden'));
 
 for (const tab of document.querySelectorAll('.tab')) {
   tab.addEventListener('click', () => {
@@ -1011,7 +1021,8 @@ for (const tab of document.querySelectorAll('.tab')) {
       option.classList.toggle('active', option === tab);
       option.setAttribute('aria-pressed', String(option === tab));
     }
-    for (const name of ['media','ai']) $(name+'-page').classList.toggle('hidden', tab.dataset.tab !== name);
+    for (const name of ['media','ai','jianying']) $(name+'-page').classList.toggle('hidden', tab.dataset.tab !== name);
+    if (tab.dataset.tab === 'jianying') window.JianyingStudio?.refreshAssetPickers?.();
   });
 }
 $('task-folder-create').onclick = () => openTaskFolderDialog();

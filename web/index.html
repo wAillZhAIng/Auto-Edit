@@ -10,15 +10,19 @@
 <header class="topbar">
   <div class="brand"><span class="brand-mark" aria-hidden="true">V</span><strong>Video Studio</strong></div>
   <div class="topbar-actions">
-    <button class="button primary" id="feishu-sync-button" type="button">⟳ 一键同步</button>
     <button class="button subtle" id="settings-button" type="button">⚙ AI 设置</button>
   </div>
 </header>
+<div id="jy-global-banner" class="jy-global-banner hidden" role="status" aria-live="polite">
+  <div id="jy-global-banner-text"></div>
+  <div class="inline-action-row" id="jy-global-banner-actions"></div>
+</div>
 <main class="workspace">
   <section class="media panel" aria-label="素材与 AI 混剪">
     <nav class="tabs" aria-label="工作区">
       <button class="tab active" data-tab="media" type="button" aria-pressed="true">素材</button>
       <button class="tab" data-tab="ai" type="button" aria-pressed="false">AI 助手</button>
+      <button class="tab" data-tab="jianying" type="button" aria-pressed="false">剪映 MCP</button>
     </nav>
     <section class="sync-banner hidden" id="feishu-sync-panel" aria-live="polite">
       <div class="sync-banner-head">
@@ -53,7 +57,7 @@
       <nav class="pagination hidden" id="media-pagination" aria-label="素材分页"></nav>
     </div>
     <div class="panel-body tab-page hidden" id="ai-page">
-      <div class="section-heading"><div><h2>AI 助手</h2><p id="ai-mode-badge">按素材任务文件夹自动规划、配音、配乐和字幕。</p></div><button class="link-button" id="ai-settings-link" type="button">配置 Agent / 飞书 →</button></div>
+      <div class="section-heading"><div><h2>AI 助手</h2><p id="ai-mode-badge">按素材任务文件夹自动规划、配音、配乐和字幕。</p></div></div>
       <button class="button primary wide" id="ai-batch-export" type="button" disabled>✦ 启动批量 AI 混剪</button>
       <p class="batch-summary muted" id="batch-summary" role="status" aria-live="polite"></p>
       <section class="ai-results" aria-labelledby="batch-results-title">
@@ -68,6 +72,104 @@
         <div id="ai-batch-result" class="result-list"></div>
         <nav class="pagination hidden" id="mix-pagination" aria-label="混剪任务与成片分页"></nav>
       </section>
+    </div>
+    <div class="panel-body tab-page hidden" id="jianying-page">
+      <section class="jy-card" aria-label="剪映连接与队列控制">
+        <div class="jy-row-between">
+          <div>
+            <strong class="jy-card-title" id="jy-status-badge">剪映专业版 · 未连接</strong>
+            <p class="jy-status-text" id="jy-status-detail">点击右侧“连接剪映”即可自动检测并启动队列。</p>
+          </div>
+          <div class="inline-action-row">
+            <button class="button subtle compact" id="jy-connect-btn" type="button">连接剪映</button>
+            <button class="button primary compact" id="jy-queue-start-btn" type="button">▶ 启动队列</button>
+            <button class="button subtle compact hidden" id="jy-queue-pause-btn" type="button">⏸ 暂停</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="jy-card" aria-label="剪映生产队列">
+        <div class="jy-row-between">
+          <div class="inline-action-row">
+            <strong class="jy-card-title">生产队列</strong>
+            <span class="badge edited" id="jy-queue-badge">空闲 · 0 条</span>
+          </div>
+          <button class="button subtle compact" id="jy-queue-sync-feishu-btn" type="button">＋ 导入飞书全部待剪辑</button>
+        </div>
+        <div class="jy-pipeline" id="jy-queue-pipeline">
+          <div class="jy-stage" data-stage="1"><small>1. 素材</small></div>
+          <div class="jy-stage" data-stage="2"><small>2. 提交</small></div>
+          <div class="jy-stage" data-stage="3"><small>3. 剪辑</small></div>
+          <div class="jy-stage" data-stage="4"><small>4. 导出</small></div>
+          <div class="jy-stage" data-stage="5"><small>5. 完成</small></div>
+        </div>
+        <div class="jy-queue-list" id="jy-queue-list">
+          <p class="muted" style="margin:4px 0;">队列为空。点击顶部「⟳ 一键同步」即可自动拉取飞书任务并成片。</p>
+        </div>
+      </section>
+
+      <section class="jy-card hidden" id="jy-task-card" aria-label="当前剪映任务">
+        <div class="jy-row-between">
+          <strong class="jy-card-title" id="jy-task-title">当前任务</strong>
+          <span class="badge pending" id="jy-task-badge">执行中</span>
+        </div>
+        <p class="jy-status-text" id="jy-task-message"></p>
+        <div class="jy-interaction hidden" id="jy-interaction-box"></div>
+      </section>
+
+      <details class="jy-details">
+        <summary>自动化规则与导出设置（默认已配好：自动去穿模 + 1080P）</summary>
+        <div style="display:grid;gap:8px;margin-top:8px;">
+          <label class="jy-switch-row">
+            <span>存在飞书「参考图」时，先用本机 Antigravity 自动切除穿模再送剪映</span>
+            <input id="jy-cfg-auto-declip" type="checkbox" checked>
+          </label>
+          <label class="jy-switch-row">
+            <span>飞书同步跳过外部大模型（直接给剪映成片）</span>
+            <input id="jy-cfg-skip-llm" type="checkbox" checked>
+          </label>
+          <label class="jy-switch-row">
+            <span>飞书“一键同步”后自动加入剪映队列</span>
+            <input id="jy-cfg-auto-enqueue" type="checkbox" checked>
+          </label>
+          <label class="jy-switch-row">
+            <span>入队后自动启动串行生产</span>
+            <input id="jy-cfg-auto-start" type="checkbox" checked>
+          </label>
+          <label class="jy-switch-row">
+            <span>导出完成后自动勾选飞书「是否已剪辑」</span>
+            <input id="jy-cfg-auto-mark" type="checkbox" checked>
+          </label>
+          <div class="jy-export-grid">
+            <label class="jy-field">
+              <span>导出分辨率</span>
+              <select id="jy-export-resolution">
+                <option value="1080P" selected>1080P</option>
+                <option value="2K">2K</option>
+                <option value="4K">4K</option>
+              </select>
+            </label>
+            <label class="jy-field">
+              <span>导出格式</span>
+              <select id="jy-export-format">
+                <option value="MP4" selected>MP4</option>
+                <option value="MOV">MOV</option>
+              </select>
+            </label>
+          </div>
+          <label class="jy-field">
+            <span>导出目录</span>
+            <div class="inline-action-row">
+              <input id="jy-export-dir" type="text" style="flex:1;" placeholder="留空沿用剪映默认目录">
+              <button class="button subtle compact" id="jy-choose-dir-btn" type="button">选择</button>
+            </div>
+          </label>
+          <label class="jy-field">
+            <span>默认自动成片要求（飞书脚本列为空时使用）</span>
+            <textarea id="jy-cfg-default-prompt" rows="2" maxlength="2000"></textarea>
+          </label>
+        </div>
+      </details>
     </div>
   </section>
   <section class="preview panel" aria-labelledby="player-title">
@@ -173,5 +275,6 @@
 <div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
 <script src="/batch-tasks.js" defer></script>
 <script src="/app.js" defer></script>
+<script src="/jianying.js" defer></script>
 </body>
 </html>
